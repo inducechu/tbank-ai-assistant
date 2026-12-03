@@ -5,10 +5,13 @@ from pathlib import Path
 import httpx
 from dotenv import load_dotenv
 
+load_dotenv()
+
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from core.compaction import compact_if_needed
 from core.tools import (
     collect_agents_md,
     edit_file,
@@ -20,9 +23,16 @@ from core.tools import (
     run_shell,
     write_file,
 )
+from memory.store import (
+    get_history,
+    init_db,
+    recall_facts,
+    remember_fact,
+    replace_history_with_summary,
+    save_message,
+)
 
-load_dotenv()
-
+AGENT_NAME = os.getenv("AGENT_NAME", "ОГРЫЗОК")
 GATEWAY_URL = "http://localhost:4000/v1/chat/completions"
 API_KEY = os.getenv("LITELLM_MASTER_KEY", "sk-ogryzok-local-123")
 
@@ -128,45 +138,80 @@ TOOLS_SCHEMA = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "remember_fact",
+            "description": "Сохраняет важный факт, предпочтение или задачу пользователя в долговременную память.",
+            "parameters": {
+                "type": "object",
+                "properties": {"fact_text": {"type": "string"}},
+                "required": ["fact_text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "recall_facts",
+            "description": "Ищет сохранённые факты в долговременной памяти по смыслу и ключевым словам.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        },
+    },
 ]
 
-TOOL_REGISTRY = {
-    "list_directory": list_directory,
-    "read_file": read_file,
-    "write_file": write_file,
-    "edit_file": edit_file,
-    "load_skill": load_skill,
-    "read_skill_resource": read_skill_resource,
-    "run_shell": run_shell,
-}
 
-
-def build_system_prompt() -> str:
+def build_system_prompt(user_id: str, user_prompt: str) -> str:
     root_agents = collect_agents_md(".")
     skills_list = get_skills_index()
+    relevant_facts = recall_facts(user_id, user_prompt, top_k=3)
     return (
-        "Ты персональный ИИ-ассистент «Огрызок».\n"
-        "Перед выполнением задач проверяй доступные навыки и соблюдай правила AGENTS.md.\n\n"
+        f"Ты персональный ИИ-ассистент «{AGENT_NAME}».\n"
+        "Перед выполнением задач проверяй доступные навыки и соблюдай правила AGENTS.md.\n"
+        "Если пользователь сообщает важные личные данные, предпочтения или дедлайны — сохраняй их через remember_fact.\n\n"
+        f"Релевантные факты из долговременной памяти:\n{relevant_facts}\n\n"
         f"Доступные навыки (вызывай load_skill перед использованием):\n{skills_list}\n\n"
         f"{root_agents}"
     ).strip()
 
 
-def run_agent(user_prompt: str) -> str:
-    messages = [
-        {"role": "system", "content": build_system_prompt()},
-        {"role": "user", "content": user_prompt},
-    ]
+def run_agent(user_prompt: str, user_id: str = "owner") -> str:
+    init_db()
+    user_msg = {"role": "user", "content": user_prompt}
+    save_message(user_id, user_msg)
+
+    messages = [{"role": "system", "content": build_system_prompt(user_id, user_prompt)}] + get_history(user_id)
     headers = {"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"}
+
+    tool_registry = {
+        "list_directory": list_directory,
+        "read_file": read_file,
+        "write_file": write_file,
+        "edit_file": edit_file,
+        "load_skill": load_skill,
+        "read_skill_resource": read_skill_resource,
+        "run_shell": run_shell,
+        "remember_fact": lambda fact_text: remember_fact(user_id, fact_text),
+        "recall_facts": lambda query: recall_facts(user_id, query),
+    }
 
     with httpx.Client(timeout=60.0) as client:
         for _ in range(12):
+            messages, summary, recent = compact_if_needed(messages)
+            if summary is not None:
+                replace_history_with_summary(user_id, summary, recent)
+
             payload = {"model": "default-llm", "messages": messages, "tools": TOOLS_SCHEMA}
             response = client.post(GATEWAY_URL, headers=headers, json=payload)
             response.raise_for_status()
 
             assistant_msg = response.json()["choices"][0]["message"]
             messages.append(assistant_msg)
+            save_message(user_id, assistant_msg)
 
             tool_calls = assistant_msg.get("tool_calls")
             if not tool_calls:
@@ -178,10 +223,10 @@ def run_agent(user_prompt: str) -> str:
                 try:
                     fn_args = json.loads(raw_args)
                     print(f"[TOOL] {fn_name}({fn_args})")
-                    if fn_name not in TOOL_REGISTRY:
+                    if fn_name not in tool_registry:
                         result = f"Ошибка: неизвестный инструмент '{fn_name}'."
                     else:
-                        result = TOOL_REGISTRY[fn_name](**fn_args)
+                        result = tool_registry[fn_name](**fn_args)
                 except Exception as exc:
                     result = (
                         f"Ошибка вызова {fn_name}: {type(exc).__name__}: {exc}. "
@@ -189,19 +234,19 @@ def run_agent(user_prompt: str) -> str:
                     )
                     print(f"[TOOL ERROR] {result}")
 
-                messages.append({
+                tool_msg = {
                     "role": "tool",
                     "tool_call_id": call["id"],
                     "content": str(result),
-                })
+                }
+                messages.append(tool_msg)
+                save_message(user_id, tool_msg)
 
     return "Превышен лимит шагов агента."
 
 
 if __name__ == "__main__":
-    print("=== Ассистент «ОГРЫЗОК» запущен ===")
-    prompt = (
-        "Выполни навык env-check, а затем создай в workspace файл app/calc.py "
-        "с функцией сложения двух чисел по правилам проекта и запусти его через bash."
-    )
-    print("\nОтвет:\n", run_agent(prompt))
+    print(f"=== Ассистент «{AGENT_NAME}» запущен ===")
+    print(run_agent("Запомни, что я пишу бэкенд на Java и Spring, а этот проект называется ОГРЫЗОК."))
+    print("\n--- Новый запрос ---")
+    print(run_agent("Как тебя зовут и на чём я пишу бэкенд?"))
