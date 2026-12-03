@@ -184,6 +184,9 @@ def run_agent(user_prompt: str, user_id: str = "owner") -> str:
     user_msg = {"role": "user", "content": user_prompt}
     save_message(user_id, user_msg)
 
+    mcp = MCPManager()
+    all_tools = TOOLS_SCHEMA + mcp.get_openai_tools()
+
     messages = [{"role": "system", "content": build_system_prompt(user_id, user_prompt)}] + get_history(user_id)
     headers = {"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"}
 
@@ -199,50 +202,55 @@ def run_agent(user_prompt: str, user_id: str = "owner") -> str:
         "recall_facts": lambda query: recall_facts(user_id, query),
     }
 
-    with httpx.Client(timeout=60.0) as client:
-        for _ in range(12):
-            messages, summary, recent = compact_if_needed(messages)
-            if summary is not None:
-                replace_history_with_summary(user_id, summary, recent)
+    try:
+        with httpx.Client(timeout=60.0) as client:
+            for _ in range(12):
+                messages, summary, recent = compact_if_needed(messages)
+                if summary is not None:
+                    replace_history_with_summary(user_id, summary, recent)
 
-            payload = {"model": "default-llm", "messages": messages, "tools": TOOLS_SCHEMA}
-            response = client.post(GATEWAY_URL, headers=headers, json=payload)
-            response.raise_for_status()
+                payload = {"model": "default-llm", "messages": messages, "tools": all_tools}
+                response = client.post(GATEWAY_URL, headers=headers, json=payload)
+                response.raise_for_status()
 
-            assistant_msg = response.json()["choices"][0]["message"]
-            messages.append(assistant_msg)
-            save_message(user_id, assistant_msg)
+                assistant_msg = response.json()["choices"][0]["message"]
+                messages.append(assistant_msg)
+                save_message(user_id, assistant_msg)
 
-            tool_calls = assistant_msg.get("tool_calls")
-            if not tool_calls:
-                return assistant_msg.get("content", "")
+                tool_calls = assistant_msg.get("tool_calls")
+                if not tool_calls:
+                    return assistant_msg.get("content", "")
 
-            for call in tool_calls:
-                fn_name = call["function"]["name"]
-                raw_args = call["function"].get("arguments") or "{}"
-                try:
-                    fn_args = json.loads(raw_args)
-                    print(f"[TOOL] {fn_name}({fn_args})")
-                    if fn_name not in tool_registry:
-                        result = f"Ошибка: неизвестный инструмент '{fn_name}'."
-                    else:
-                        result = tool_registry[fn_name](**fn_args)
-                except Exception as exc:
-                    result = (
-                        f"Ошибка вызова {fn_name}: {type(exc).__name__}: {exc}. "
-                        "Проверь точные имена параметров по схеме инструмента и повтори вызов."
-                    )
-                    print(f"[TOOL ERROR] {result}")
+                for call in tool_calls:
+                    fn_name = call["function"]["name"]
+                    raw_args = call["function"].get("arguments") or "{}"
+                    try:
+                        fn_args = json.loads(raw_args)
+                        print(f"[TOOL] {fn_name}({fn_args})")
+                        if mcp.is_mcp_tool(fn_name):
+                            result = mcp.call_tool(fn_name, fn_args)
+                        elif fn_name in tool_registry:
+                            result = tool_registry[fn_name](**fn_args)
+                        else:
+                            result = f"Ошибка: неизвестный инструмент '{fn_name}'."
+                    except Exception as exc:
+                        result = (
+                            f"Ошибка вызова {fn_name}: {type(exc).__name__}: {exc}. "
+                            "Проверь точные имена параметров по схеме инструмента и повтори вызов."
+                        )
+                        print(f"[TOOL ERROR] {result}")
 
-                tool_msg = {
-                    "role": "tool",
-                    "tool_call_id": call["id"],
-                    "content": str(result),
-                }
-                messages.append(tool_msg)
-                save_message(user_id, tool_msg)
+                    tool_msg = {
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": str(result),
+                    }
+                    messages.append(tool_msg)
+                    save_message(user_id, tool_msg)
 
-    return "Превышен лимит шагов агента."
+        return "Превышен лимит шагов агента."
+    finally:
+        mcp.close_all()
 
 
 if __name__ == "__main__":
