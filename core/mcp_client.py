@@ -1,10 +1,10 @@
 import json
 import os
+import shutil
 import subprocess
 import threading
 from pathlib import Path
 from typing import Any
-import shutil
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = BASE_DIR / "mcp_servers.json"
@@ -15,13 +15,13 @@ def resolve_workspace_path(command: str, raw_path: str = "workspace") -> str:
     if not p.is_absolute():
         p = (BASE_DIR / p).resolve()
 
-    # Если запускаем Windows-утилиту из WSL, переводим Linux-путь в формат Windows
     is_win_runner = command.lower().endswith(("cmd.exe", "powershell.exe", "pwsh.exe", ".cmd", ".bat"))
     if is_win_runner and str(p).startswith("/mnt/") and shutil.which("wslpath"):
         win_path = subprocess.check_output(["wslpath", "-w", str(p)], text=True).strip()
         return win_path
 
     return str(p)
+
 
 class StdioMCPClient:
     """Минимальный клиент Model Context Protocol (JSON-RPC 2.0 по stdio)."""
@@ -80,7 +80,6 @@ class StdioMCPClient:
                 try:
                     msg = json.loads(line)
                 except json.JSONDecodeError:
-                    # Некоторые серверы могут писать не-JSON строки в stdout
                     continue
                 if msg.get("id") == payload.get("id"):
                     if "error" in msg:
@@ -118,7 +117,6 @@ class StdioMCPClient:
         self.tools = (result or {}).get("tools", [])
 
     def to_openai_tools(self) -> list[dict[str, Any]]:
-        """Преобразует MCP-инструменты в схему OpenAI tools с префиксом mcp_<server>__<tool>."""
         converted: list[dict[str, Any]] = []
         for t in self.tools:
             tool_name = f"mcp_{self.name}__{t['name']}"
@@ -202,7 +200,6 @@ class MCPManager:
         return tool_name.startswith("mcp_") and "__" in tool_name
 
     def call_tool(self, full_tool_name: str, arguments: dict[str, Any]) -> str:
-        # Формат: mcp_<server>__<tool>
         without_prefix = full_tool_name[4:]
         server_name, mcp_tool_name = without_prefix.split("__", 1)
         client = self.clients.get(server_name)

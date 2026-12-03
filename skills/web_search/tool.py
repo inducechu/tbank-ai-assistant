@@ -1,57 +1,66 @@
-import html
+import os
 import re
 import sys
-import urllib.parse
-import urllib.request
+from pathlib import Path
+
+import httpx
+from ddgs import DDGS
+from dotenv import load_dotenv
+
+ROOT_DIR = Path(__file__).resolve().parent.parent.parent
+load_dotenv(ROOT_DIR / ".env")
 
 
-def search_web(query: str, max_results: int = 5) -> str:
-    url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote_plus(query)
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"},
+def _get_proxy() -> str | None:
+    return (
+        os.getenv("HTTPS_PROXY", "").strip()
+        or os.getenv("HTTP_PROXY", "").strip()
+        or os.getenv("TELEGRAM_PROXY", "").strip()
+        or None
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        raw_html = resp.read().decode("utf-8", errors="ignore")
-
-    titles = re.findall(r'class="result__a"[^>]*>(.*?)</a>', raw_html)
-    links = re.findall(r'class="result__url"[^>]*>(.*?)</a>', raw_html)
-    snippets = re.findall(r'class="result__snippet"[^>]*>(.*?)</a>|class="result__snippet"[^>]*>(.*?)</div>', raw_html)
-
-    items: list[str] = []
-    for i in range(min(max_results, len(titles))):
-        t = html.unescape(re.sub(r"<.*?>", "", titles[i])).strip()
-        u = html.unescape(re.sub(r"<.*?>", "", links[i])).strip() if i < len(links) else ""
-        sn_raw = ""
-        if i < len(snippets):
-            sn_raw = snippets[i][0] or snippets[i][1] or ""
-        sn = html.unescape(re.sub(r"<.*?>", "", sn_raw)).strip()
-        items.append(f"{i + 1}. {t}\n   URL: {u}\n   {sn}")
-
-    return "\n\n".join(items) if items else "Результатов не найдено."
 
 
-def fetch_url(url: str, max_chars: int = 2500) -> str:
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"},
-    )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        raw_html = resp.read().decode("utf-8", errors="ignore")
-    cleaned = re.sub(r"<(script|style).*?>.*?</\1>", " ", raw_html, flags=re.S | re.I)
-    text = re.sub(r"<.*?>", " ", cleaned)
-    text = html.unescape(re.sub(r"\s+", " ", text)).strip()
-    return text[:max_chars] if text else "Не удалось извлечь текст."
+def search(query: str, max_results: int = 5) -> str:
+    proxy = _get_proxy()
+    try:
+        results = list(DDGS(proxy=proxy, timeout=15).text(query, max_results=max_results))
+    except Exception as exc:
+        return f"Ошибка поиска: {exc}"
+
+    if not results:
+        return "Результатов не найдено."
+
+    lines = []
+    for idx, item in enumerate(results, 1):
+        title = item.get("title", "Без заголовка")
+        href = item.get("href", "")
+        body = item.get("body", "")
+        lines.append(f"{idx}. {title}\n   URL: {href}\n   {body}")
+    return "\n\n".join(lines)
+
+
+def fetch(url: str, max_chars: int = 4000) -> str:
+    proxy = _get_proxy()
+    try:
+        with httpx.Client(proxy=proxy, timeout=15.0, follow_redirects=True) as client:
+            resp = client.get(url, headers={"User-Agent": "Mozilla/5.0"})
+            resp.raise_for_status()
+            text = re.sub(r"<[^>]+>", " ", resp.text)
+            text = re.sub(r"\s+", " ", text).strip()
+            return text[:max_chars] if text else "Пустая страница."
+    except Exception as exc:
+        return f"Ошибка загрузки страницы: {exc}"
+
+
+def main() -> None:
+    if len(sys.argv) < 3 or sys.argv[1] not in {"search", "fetch"}:
+        print("Использование: python3 tool.py [search|fetch] <query_or_url>")
+        sys.exit(1)
+
+    cmd = sys.argv[1]
+    arg = " ".join(sys.argv[2:]).strip()
+    print(search(arg) if cmd == "search" else fetch(arg))
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 3:
-        print("Использование: python3 tool.py [search|fetch] <query_or_url>")
-        sys.exit(1)
-    mode, arg = sys.argv[1], sys.argv[2]
-    if mode == "search":
-        print(search_web(arg))
-    elif mode == "fetch":
-        print(fetch_url(arg))
-    else:
-        print(f"Неизвестный режим: {mode}")
+    main()
