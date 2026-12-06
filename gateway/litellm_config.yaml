@@ -1,0 +1,23 @@
+model_list:
+  - model_name: default-embedding
+    litellm_params:
+      model: openrouter/baai/bge-m3
+      api_key: os.environ/OPENROUTER_API_KEY
+
+  - model_name: default-llm
+    litellm_params:
+      model: openrouter/openai/gpt-4o-mini
+      api_key: os.environ/OPENROUTER_API_KEY
+
+  - model_name: default-embed
+    litellm_params:
+      model: openrouter/nvidia/nemotron-3.5-embed-1b:free
+      api_key: os.environ/OPENROUTER_API_KEY
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  max_budget: 5.0
+  budget_duration: 1d
+
+litellm_settings:
+  callbacks: ["otel"]
