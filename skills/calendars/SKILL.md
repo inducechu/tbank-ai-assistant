@@ -1,12 +1,9 @@
 ---
 name: calendars
-description: Работа с двумя календарями (work и study): добавление событий, просмотр расписания и поиск пересечений.
+description: Локальные календари work и study, поиск пересечений, личный календарь CalDAV и внешнее расписание ICS.
 ---
 
-# Навык Dual Calendars
-
-Доступны два календаря: `work` и `study` (файл `data/calendars.json`).
-Команды через `skills/calendars/tool.py`:
-- Добавить событие: `python3 skills/calendars/tool.py add <work|study> "Название" "2026-12-03T14:00" "2026-12-03T15:00"`
-- Список событий: `python3 skills/calendars/tool.py list [--cal work|study]`
-- Проверить пересечения между календарями: `python3 skills/calendars/tool.py conflicts`
+- `skill_calendar_add`, `skill_calendar_list` и `skill_calendar_conflicts` работают с локальными календарями.
+- `personal_calendar` показывает личный календарь CalDAV. `add_personal_event` добавляет событие по явной просьбе владельца.
+- `external_calendar` читает настроенный календарь ICS. Уточни число дней и обозначь источник.
+- Передавай даты в ISO 8601. Даты без смещения трактуются в настроенном часовом поясе.

@@ -4,8 +4,8 @@
       "command": "npx",
       "args": [
         "-y",
-        "@modelcontextprotocol/server-filesystem",
-        "./workspace"
+        "@modelcontextprotocol/server-filesystem@2.4.2",
+        "${WORKSPACE_DIR}"
       ]
     }
   }

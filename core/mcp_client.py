@@ -1,8 +1,10 @@
 import json
 import os
+import queue
 import shutil
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +32,12 @@ class StdioMCPClient:
         self.name = name
         self.command = command
         self.args = args
-        merged_env = os.environ.copy()
+        inherited = {
+            "PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "COMSPEC",
+            "PATHEXT", "TMP", "TEMP", "TMPDIR", "LANG", "LC_ALL", "HTTPS_PROXY", "HTTP_PROXY",
+            "NO_PROXY", "NODE_EXTRA_CA_CERTS", "NPM_CONFIG_CACHE", "NPM_CONFIG_OFFLINE",
+        }
+        merged_env = {key: value for key, value in os.environ.items() if key.upper() in inherited}
         if env:
             merged_env.update(env)
 
@@ -38,7 +45,7 @@ class StdioMCPClient:
             [command, *args],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             bufsize=1,
@@ -46,8 +53,22 @@ class StdioMCPClient:
         )
         self._lock = threading.Lock()
         self._req_id = 0
+        self._responses: queue.Queue[str | None] = queue.Queue()
+        threading.Thread(target=self._read_stdout, daemon=True).start()
         self.tools: list[dict[str, Any]] = []
-        self._initialize()
+        try:
+            self._initialize()
+        except Exception:
+            self.close()
+            raise
+
+    def _read_stdout(self) -> None:
+        try:
+            assert self._proc.stdout is not None
+            for line in self._proc.stdout:
+                self._responses.put(line)
+        finally:
+            self._responses.put(None)
 
     def _next_id(self) -> int:
         self._req_id += 1
@@ -60,8 +81,7 @@ class StdioMCPClient:
         raw = json.dumps(payload, ensure_ascii=False) + "\n"
         with self._lock:
             if self._proc.poll() is not None:
-                err = self._proc.stderr.read() if self._proc.stderr else ""
-                raise RuntimeError(f"MCP-сервер '{self.name}' завершился (code={self._proc.returncode}): {err}")
+                raise RuntimeError(f"MCP-сервер '{self.name}' завершился (code={self._proc.returncode}).")
 
             self._proc.stdin.write(raw)
             self._proc.stdin.flush()
@@ -69,11 +89,18 @@ class StdioMCPClient:
             if not expect_response:
                 return None
 
+            deadline = time.monotonic() + 15
             while True:
-                line = self._proc.stdout.readline()
+                try:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise queue.Empty
+                    line = self._responses.get(timeout=remaining)
+                except queue.Empty as exc:
+                    self.close()
+                    raise TimeoutError(f"MCP-сервер '{self.name}' не ответил за 15 секунд.") from exc
                 if not line:
-                    err = self._proc.stderr.read() if self._proc.stderr else ""
-                    raise RuntimeError(f"Пустой ответ от MCP-сервера '{self.name}': {err}")
+                    raise RuntimeError(f"Пустой ответ от MCP-сервера '{self.name}'.")
                 line = line.strip()
                 if not line:
                     continue
@@ -155,12 +182,21 @@ class StdioMCPClient:
         return "\n".join(parts).strip() or "(пустой ответ MCP)"
 
     def close(self) -> None:
-        if self._proc.poll() is None:
-            self._proc.terminate()
+        if self._proc.stdin is not None and not self._proc.stdin.closed:
             try:
-                self._proc.wait(timeout=3)
+                self._proc.stdin.close()
+            except BrokenPipeError:
+                pass
+        if self._proc.poll() is None:
+            try:
+                self._proc.wait(timeout=1)
             except subprocess.TimeoutExpired:
-                self._proc.kill()
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+                    self._proc.wait()
 
 
 class MCPManager:
@@ -171,7 +207,8 @@ class MCPManager:
         if not config_path.exists():
             return
         data = json.loads(config_path.read_text(encoding="utf-8"))
-        for name, cfg in (data.get("servers") or {}).items():
+        servers = data.get("mcpServers", data.get("servers")) or {}
+        for name, cfg in servers.items():
             try:
                 ws_resolved = resolve_workspace_path(cfg["command"], "workspace")
                 raw_args = cfg.get("args", [])
@@ -181,7 +218,7 @@ class MCPManager:
                 ]
                 client = StdioMCPClient(
                     name=name,
-                    command=cfg["command"],
+                    command=shutil.which(cfg["command"]) or cfg["command"],
                     args=resolved_args,
                     env=cfg.get("env"),
                 )

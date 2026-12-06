@@ -1,5 +1,6 @@
 .venv
 venv
+node_modules
 __pycache__
 *.py[cod]
 .git
@@ -8,5 +9,6 @@ __pycache__
 data/*.db
 data/*.log
 data/tg_chat_id.txt
+data/
 .idea
 .vscode

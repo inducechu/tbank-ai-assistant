@@ -1,86 +1,118 @@
 import argparse
 import json
+import sqlite3
+import sys
+from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 
-ROOT_DIR = Path(__file__).resolve().parent.parent.parent
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from core.config import APP_TIMEZONE, DB_PATH, ROOT_DIR
+
 CAL_FILE = ROOT_DIR / "data" / "calendars.json"
 VALID_CALS = ("work", "study")
 
 
-def load_data() -> dict[str, list[dict]]:
-    if not CAL_FILE.exists():
-        return {"work": [], "study": []}
-    data = json.loads(CAL_FILE.read_text(encoding="utf-8"))
-    for k in VALID_CALS:
-        data.setdefault(k, [])
-    return data
+def _dt(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=APP_TIMEZONE)
 
 
-def save_data(data: dict[str, list[dict]]) -> None:
-    CAL_FILE.parent.mkdir(parents=True, exist_ok=True)
-    CAL_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+@contextmanager
+def _events():
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(DB_PATH, timeout=15)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        already = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='calendar_events'").fetchone()
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS calendar_events (
+                id INTEGER PRIMARY KEY,
+                calendar TEXT NOT NULL,
+                title TEXT NOT NULL,
+                start TEXT NOT NULL,
+                end TEXT NOT NULL
+            )
+            """
+        )
+        if not already and CAL_FILE.is_file():
+            legacy = json.loads(CAL_FILE.read_text(encoding="utf-8"))
+            for name in VALID_CALS:
+                conn.executemany(
+                    "INSERT INTO calendar_events(calendar,title,start,end) VALUES(?,?,?,?)",
+                    [(name, item["title"], _dt(item["start"]).isoformat(), _dt(item["end"]).isoformat())
+                     for item in legacy.get(name, [])],
+                )
+        yield conn
+
+
+def add_event(calendar: str, title: str, start: str, end: str) -> str:
+    if calendar not in VALID_CALS:
+        raise ValueError("Поддерживаются календари work и study.")
+    if not title.strip() or len(title) > 250:
+        raise ValueError("Название должно содержать от 1 до 250 символов.")
+    beginning, ending = _dt(start), _dt(end)
+    if ending <= beginning:
+        raise ValueError("Время окончания должно быть позже времени начала.")
+    with _events() as conn:
+        event_id = conn.execute(
+            "INSERT INTO calendar_events(calendar,title,start,end) VALUES(?,?,?,?)",
+            (calendar, title, beginning.isoformat(), ending.isoformat()),
+        ).lastrowid
+    return f"[{calendar}] Добавлено #{event_id}: {title} ({beginning.isoformat()} — {ending.isoformat()})"
+
+
+def _read_events():
+    with _events() as conn:
+        rows = conn.execute("SELECT id, calendar, title, start, end FROM calendar_events").fetchall()
+    return sorted(((i, cal, name, _dt(start), _dt(end)) for i, cal, name, start, end in rows), key=lambda row: row[3])
+
+
+def list_events(calendar: str = "all") -> str:
+    if calendar not in {*VALID_CALS, "all"}:
+        raise ValueError("Поддерживаются календари work, study и all.")
+    lines = [
+        f"- [{cal}] #{i} | {start.astimezone(APP_TIMEZONE).isoformat(timespec='minutes')} — "
+        f"{end.astimezone(APP_TIMEZONE).isoformat(timespec='minutes')} | {title}"
+        for i, cal, title, start, end in _read_events()
+        if calendar in {cal, "all"}
+    ]
+    return "\n".join(lines[:50]) or "Событий нет."
+
+
+def conflicts() -> str:
+    records = _read_events()
+    lines = []
+    for _, work_cal, work_title, work_start, work_end in records:
+        if work_cal != "work":
+            continue
+        for _, study_cal, study_title, study_start, study_end in records:
+            if study_cal == "study" and max(work_start, study_start) < min(work_end, study_end):
+                lines.append(f"- Конфликт: [work] «{work_title}» и [study] «{study_title}»")
+                if len(lines) == 30:
+                    return "\n".join(lines)
+    return "\n".join(lines) or "Пересечений между календарями work и study не найдено."
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
-
-    p_add = sub.add_parser("add")
-    p_add.add_argument("calendar", choices=VALID_CALS)
-    p_add.add_argument("title")
-    p_add.add_argument("start")
-    p_add.add_argument("end")
-
-    p_list = sub.add_parser("list")
-    p_list.add_argument("--cal", choices=VALID_CALS, default=None)
-
+    add = sub.add_parser("add")
+    add.add_argument("calendar", choices=VALID_CALS)
+    for field in ("title", "start", "end"):
+        add.add_argument(field)
+    listing = sub.add_parser("list")
+    listing.add_argument("--cal", choices=VALID_CALS, default="all")
     sub.add_parser("conflicts")
-
     args = parser.parse_args()
-    data = load_data()
-
     if args.cmd == "add":
-        start_dt = datetime.fromisoformat(args.start)
-        end_dt = datetime.fromisoformat(args.end)
-        if end_dt <= start_dt:
-            raise ValueError("Время окончания должно быть позже времени начала.")
-        events = data[args.calendar]
-        next_id = max([e.get("id", 0) for e in events], default=0) + 1
-        ev = {
-            "id": next_id,
-            "title": args.title,
-            "start": start_dt.isoformat(timespec="minutes"),
-            "end": end_dt.isoformat(timespec="minutes"),
-        }
-        events.append(ev)
-        events.sort(key=lambda x: x["start"])
-        save_data(data)
-        print(f"[{args.calendar}] Добавлено #{next_id}: {ev['title']} ({ev['start']} — {ev['end']})")
-
+        print(add_event(args.calendar, args.title, args.start, args.end))
     elif args.cmd == "list":
-        cals = [args.cal] if args.cal else list(VALID_CALS)
-        for c in cals:
-            print(f"=== Календарь: {c} ===")
-            if not data[c]:
-                print("  (событий нет)")
-            for e in data[c]:
-                print(f"  #{e['id']} | {e['start']} — {e['end']} | {e['title']}")
-
-    elif args.cmd == "conflicts":
-        found = False
-        for w in data["work"]:
-            w_s, w_e = datetime.fromisoformat(w["start"]), datetime.fromisoformat(w["end"])
-            for s in data["study"]:
-                s_s, s_e = datetime.fromisoformat(s["start"]), datetime.fromisoformat(s["end"])
-                if max(w_s, s_s) < min(w_e, s_e):
-                    found = True
-                    print(
-                        f"Конфликт: [work] '{w['title']}' ({w['start']}—{w['end']}) "
-                        f"пересекается с [study] '{s['title']}' ({s['start']}—{s['end']})"
-                    )
-        if not found:
-            print("Пересечений между календарями work и study не найдено.")
+        print(list_events(args.cal))
+    else:
+        print(conflicts())
 
 
 if __name__ == "__main__":

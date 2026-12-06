@@ -5,40 +5,49 @@ from pathlib import Path
 from aiogram import Bot, Dispatcher, types
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.filters import CommandStart
-from dotenv import load_dotenv
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-load_dotenv()
-
+from core.config import telegram_owner_id
 from core.queue import submit_task
 
 AGENT_NAME = os.getenv("AGENT_NAME", "ОГРЫЗОК")
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-ALLOWED_TG_ID = os.getenv("ALLOWED_TG_ID", "").strip()
 TELEGRAM_PROXY = os.getenv("TELEGRAM_PROXY", "").strip()
-CHAT_ID_FILE = ROOT_DIR / "data" / "tg_chat_id.txt"
 
 dp = Dispatcher()
 
 
-def _save_owner_chat_id(chat_id: int) -> None:
-    CHAT_ID_FILE.parent.mkdir(parents=True, exist_ok=True)
-    CHAT_ID_FILE.write_text(str(chat_id), encoding="utf-8")
+def configuration_error() -> str | None:
+    if not BOT_TOKEN:
+        return "Не задан TELEGRAM_BOT_TOKEN в файле .env."
+    if telegram_owner_id() is None:
+        return "Укажите числовой ALLOWED_TG_ID владельца в файле .env."
+    return None
+
+
+def _is_owner(message: types.Message) -> bool:
+    owner_id = telegram_owner_id()
+    return (
+        owner_id is not None
+        and message.from_user is not None
+        and message.from_user.id == owner_id
+        and message.chat.type == "private"
+        and message.chat.id == owner_id
+    )
 
 
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message) -> None:
-    if message.from_user and ALLOWED_TG_ID and str(message.from_user.id) != ALLOWED_TG_ID:
-        await message.answer("Доступ разрешён только владельцу ассистента.")
+    if not _is_owner(message):
+        await message.answer("Бот доступен владельцу в личном чате.")
         return
 
-    _save_owner_chat_id(message.chat.id)
     await message.answer(
         f"Привет! Я персональный ИИ-ассистент «{AGENT_NAME}».\n"
-        f"Твой chat_id ({message.chat.id}) сохранён — сюда будут приходить напоминания."
+        "Напоминания будут приходить в этот личный чат."
     )
 
 
@@ -47,11 +56,10 @@ async def handle_message(message: types.Message) -> None:
     if not message.text or not message.from_user:
         return
 
-    if ALLOWED_TG_ID and str(message.from_user.id) != ALLOWED_TG_ID:
-        await message.answer("Доступ разрешён только владельцу ассистента.")
+    if not _is_owner(message):
+        await message.answer("Бот доступен владельцу в личном чате.")
         return
 
-    _save_owner_chat_id(message.chat.id)
     await message.bot.send_chat_action(chat_id=message.chat.id, action="typing")
     reply = await submit_task(message.text, user_id="owner")
 
@@ -60,8 +68,9 @@ async def handle_message(message: types.Message) -> None:
 
 
 async def main(handle_signals: bool = True) -> None:
-    if not BOT_TOKEN:
-        raise RuntimeError("Не задан TELEGRAM_BOT_TOKEN в файле .env")
+    error = configuration_error()
+    if error:
+        raise RuntimeError(error)
 
     session = AiohttpSession(proxy=TELEGRAM_PROXY) if TELEGRAM_PROXY else None
     bot = Bot(token=BOT_TOKEN, session=session) if session else Bot(token=BOT_TOKEN)

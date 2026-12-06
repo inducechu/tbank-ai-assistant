@@ -9,6 +9,11 @@ model_list:
       model: openrouter/openai/gpt-4o-mini
       api_key: os.environ/OPENROUTER_API_KEY
 
+  - model_name: fallback-llm
+    litellm_params:
+      model: openrouter/openai/gpt-4.1-mini
+      api_key: os.environ/OPENROUTER_API_KEY
+
   - model_name: default-embed
     litellm_params:
       model: openrouter/nvidia/nemotron-3.5-embed-1b:free
@@ -16,8 +21,13 @@ model_list:
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
-  max_budget: 5.0
-  budget_duration: 1d
 
 litellm_settings:
+  max_budget: 5.0
+  budget_duration: 1d
   callbacks: ["otel"]
+  turn_off_message_logging: true
+
+router_settings:
+  fallbacks: [{"default-llm": ["fallback-llm"]}]
+  num_retries: 1
