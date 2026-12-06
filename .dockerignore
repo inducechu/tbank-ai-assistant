@@ -1,0 +1,12 @@
+.venv
+venv
+__pycache__
+*.py[cod]
+.git
+.gitignore
+.env
+data/*.db
+data/*.log
+data/tg_chat_id.txt
+.idea
+.vscode

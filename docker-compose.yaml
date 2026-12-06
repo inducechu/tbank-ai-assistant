@@ -1,6 +1,7 @@
 services:
   postgres:
     image: postgres:16-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_USER: litellm
       POSTGRES_PASSWORD: litellm_password
@@ -10,16 +11,18 @@ services:
 
   phoenix:
     image: arizephoenix/phoenix:latest
+    restart: unless-stopped
     ports:
       - "6006:6006"
       - "4317:4317"
 
   litellm:
     image: ghcr.io/berriai/litellm:main-latest
+    restart: unless-stopped
     ports:
       - "4000:4000"
     volumes:
-      - ./gateway/litellm_config.yaml:/app/config.yaml
+      - ./gateway/litellm_config.yaml:/app/config.yaml:ro
     environment:
       DATABASE_URL: postgresql://litellm:litellm_password@postgres:5432/litellm
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
@@ -33,11 +36,25 @@ services:
   sandbox:
     build: ./sandbox
     container_name: ogryzok-sandbox
+    restart: unless-stopped
     volumes:
       - ./workspace:/workspace
       - ./skills:/skills:ro
     mem_limit: 512m
     cpus: 1.0
+
+  bot:
+    build: .
+    container_name: ogryzok-bot
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      LITELLM_BASE_URL: http://litellm:4000
+    volumes:
+      - ./data:/app/data
+      - ./workspace:/app/workspace
+    depends_on:
+      - litellm
 
 volumes:
   pg_data:

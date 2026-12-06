@@ -11,8 +11,42 @@ load_dotenv()
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DB_PATH = Path(os.getenv("DB_PATH", BASE_DIR / "data" / "ogryzok.db"))
-GATEWAY_EMBED_URL = "http://localhost:4000/v1/embeddings"
+LITELLM_BASE_URL = os.getenv("LITELLM_BASE_URL", "http://127.0.0.1:4000").rstrip("/")
+GATEWAY_EMBED_URL = f"{LITELLM_BASE_URL}/v1/embeddings"
 API_KEY = os.getenv("LITELLM_MASTER_KEY", "sk-ogryzok-local-123")
+EMBED_MODEL = os.getenv("LITELLM_EMBED_MODEL", "default-embed")
+
+_local_embedder = None
+
+
+def _get_local_embedding(text: str) -> list[float] | None:
+    """Резервная локальная векторизация, если шлюз/провайдер временно недоступен."""
+    global _local_embedder
+    try:
+        if _local_embedder is None:
+            from fastembed import TextEmbedding
+
+            _local_embedder = TextEmbedding(model_name="intfloat/multilingual-e5-small")
+        return next(_local_embedder.embed([text])).tolist()
+    except Exception:
+        return None
+
+
+def _get_embedding(text: str) -> list[float] | None:
+    """Получает вектор текста через шлюз LiteLLM (default-embed)."""
+    headers = {"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"}
+    payload = {"model": EMBED_MODEL, "input": text, "encoding_format": "float"}
+    try:
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.post(GATEWAY_EMBED_URL, headers=headers, json=payload)
+            resp.raise_for_status()
+            return resp.json()["data"][0]["embedding"]
+    except Exception as exc:
+        local_vec = _get_local_embedding(text)
+        if local_vec is not None:
+            return local_vec
+        print(f"[MEMORY WARN] Embedding недоступен, используем только FTS5: {exc}")
+        return None
 
 
 def _get_conn() -> sqlite3.Connection:

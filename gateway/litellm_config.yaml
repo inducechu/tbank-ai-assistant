@@ -1,4 +1,9 @@
 model_list:
+  - model_name: default-embedding
+    litellm_params:
+      model: openrouter/baai/bge-m3
+      api_key: os.environ/OPENROUTER_API_KEY
+
   - model_name: default-llm
     litellm_params:
       model: openrouter/openai/gpt-4o-mini

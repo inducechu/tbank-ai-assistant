@@ -1,8 +1,12 @@
 {
-  "servers": {
+  "mcpServers": {
     "fs": {
-      "command": "cmd.exe",
-      "args": ["/c", "npx", "-y", "@modelcontextprotocol/server-filesystem", "${WORKSPACE_DIR}"]
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "./workspace"
+      ]
     }
   }
 }
