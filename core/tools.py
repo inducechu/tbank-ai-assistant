@@ -1,16 +1,16 @@
-import os
-import subprocess
+import re
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-WORKSPACE_DIR = (BASE_DIR / "workspace").resolve()
-SKILLS_DIR = (BASE_DIR / "skills").resolve()
-SANDBOX_CONTAINER = os.getenv("SANDBOX_CONTAINER", "ogryzok-sandbox")
+import httpx
+import yaml
+
+from core.config import SANDBOX_URL, SKILLS_DIR, WORKSPACE_DIR
 
 
 def _safe_path(rel_path: str) -> Path:
-    target = (WORKSPACE_DIR / rel_path).resolve()
-    if not target.is_relative_to(WORKSPACE_DIR):
+    root = WORKSPACE_DIR.resolve()
+    target = (root / rel_path).resolve()
+    if not target.is_relative_to(root):
         raise ValueError("Доступ запрещён: выход за пределы workspace.")
     return target
 
@@ -18,17 +18,19 @@ def _safe_path(rel_path: str) -> Path:
 def collect_agents_md(rel_path: str = ".") -> str:
     """Собирает AGENTS.md от корня workspace до целевой папки (ближайший имеет высший приоритет)."""
     target = _safe_path(rel_path)
-    current = target if target.is_dir() else target.parent
+    root = WORKSPACE_DIR.resolve()
+    current = target if target == root or target.is_dir() else target.parent
     chain: list[str] = []
 
     while True:
         for filename in ("AGENTS.md", "AGENT.md"):
             agents_file = current / filename
-            if agents_file.is_file():
-                rel = agents_file.relative_to(WORKSPACE_DIR)
-                chain.append(f"### Источник: {rel}\n{agents_file.read_text(encoding='utf-8')}")
+            if agents_file.is_file() and agents_file.resolve().is_relative_to(root):
+                rel = agents_file.relative_to(root)
+                with agents_file.open(encoding="utf-8", errors="replace") as file:
+                    chain.append(f"### Источник: {rel}\n{file.read(6000)}")
                 break
-        if current == WORKSPACE_DIR:
+        if current == root:
             break
         current = current.parent
 
@@ -44,32 +46,56 @@ def get_skills_index() -> str:
         return "Навыки не найдены."
     items: list[str] = []
     for skill_md in sorted(SKILLS_DIR.glob("*/SKILL.md")):
-        text = skill_md.read_text(encoding="utf-8")
-        name, desc = skill_md.parent.name, ""
-        if text.startswith("---"):
-            parts = text.split("---", 2)
-            if len(parts) >= 3:
-                for line in parts[1].splitlines():
-                    if line.startswith("name:"):
-                        name = line.split(":", 1)[1].strip().strip('"\'')
-                    elif line.startswith("description:"):
-                        desc = line.split(":", 1)[1].strip().strip('"\'')
-        items.append(f"- {name}: {desc}")
+        if not skill_md.resolve().is_relative_to(SKILLS_DIR.resolve()):
+            continue
+        with skill_md.open(encoding="utf-8") as file:
+            if file.readline().strip() != "---":
+                continue
+            metadata = []
+            for line in file:
+                if line.strip() == "---":
+                    break
+                metadata.append(line)
+                if len(metadata) > 250:
+                    break
+            else:
+                continue
+        if len(metadata) > 250:
+            continue
+        try:
+            fields = yaml.safe_load("".join(metadata))
+        except yaml.YAMLError:
+            continue
+        if not isinstance(fields, dict):
+            continue
+        name, description = fields.get("name"), fields.get("description")
+        if (
+            name == skill_md.parent.name
+            and len(name) <= 64
+            and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name)
+            and isinstance(description, str)
+            and 0 < len(description.strip()) <= 1024
+        ):
+            items.append(f"- {name}: {description.strip()}")
     return "\n".join(items) if items else "Навыки не найдены."
 
 
 def list_directory(path: str = ".", max_depth: int = 3) -> str:
     """Иерархическое чтение структуры каталога."""
     root = _safe_path(path)
-    if not root.exists():
-        return f"Путь не найден: {path}"
+    if not root.is_dir():
+        return f"Каталог не найден: {path}"
+    if not 1 <= max_depth <= 8:
+        raise ValueError("Глубина должна быть от 1 до 8.")
     lines: list[str] = []
 
     def walk(current: Path, depth: int) -> None:
-        if depth > max_depth:
+        if depth >= max_depth or len(lines) >= 200:
             return
         for entry in sorted(current.iterdir(), key=lambda p: (not p.is_dir(), p.name)):
-            if entry.name in {".git", "__pycache__", ".venv", "node_modules"}:
+            if len(lines) >= 200:
+                break
+            if entry.is_symlink() or entry.name in {".git", "__pycache__", ".venv", "node_modules"}:
                 continue
             indent = "  " * depth
             suffix = "/" if entry.is_dir() else ""
@@ -79,6 +105,8 @@ def list_directory(path: str = ".", max_depth: int = 3) -> str:
 
     walk(root, 0)
     tree = "\n".join(lines) or "(пустая папка)"
+    if len(lines) >= 200:
+        tree += "\n… показаны первые 200 записей"
     agents_ctx = collect_agents_md(path)
     return f"{tree}\n\n{agents_ctx}".strip()
 
@@ -87,7 +115,10 @@ def read_file(path: str) -> str:
     target = _safe_path(path)
     if not target.is_file():
         return f"Файл не найден: {path}"
-    content = target.read_text(encoding="utf-8")
+    with target.open(encoding="utf-8", errors="replace") as file:
+        content = file.read(8001)
+    if len(content) > 8000:
+        content = content[:8000] + "\n… вывод усечён"
     agents_ctx = collect_agents_md(path)
     return f"{content}\n\n{agents_ctx}".strip()
 
@@ -113,8 +144,8 @@ def edit_file(path: str, old_text: str, new_text: str) -> str:
 def load_skill(skill_name: str) -> str:
     """Стадия Activation: загружает SKILL.md и список ресурсов (scripts, references, assets)."""
     skill_dir = (SKILLS_DIR / skill_name).resolve()
-    skill_md = skill_dir / "SKILL.md"
-    if not skill_dir.is_relative_to(SKILLS_DIR) or not skill_md.is_file():
+    skill_md = (skill_dir / "SKILL.md").resolve()
+    if skill_dir.parent != SKILLS_DIR.resolve() or not skill_md.is_relative_to(skill_dir) or not skill_md.is_file():
         return f"Навык '{skill_name}' не найден."
 
     content = skill_md.read_text(encoding="utf-8")
@@ -123,7 +154,7 @@ def load_skill(skill_name: str) -> str:
         sub = skill_dir / folder
         if sub.is_dir():
             for f in sorted(sub.rglob("*")):
-                if f.is_file():
+                if f.is_file() and f.resolve().is_relative_to(skill_dir):
                     bundled.append(str(f.relative_to(skill_dir)))
 
     if bundled:
@@ -136,20 +167,26 @@ def read_skill_resource(skill_name: str, resource_path: str) -> str:
     """Стадия Execution: чтение вложенных файлов скилла."""
     skill_dir = (SKILLS_DIR / skill_name).resolve()
     target = (skill_dir / resource_path).resolve()
-    if not target.is_relative_to(skill_dir) or not target.is_file():
+    if (
+        skill_dir.parent != SKILLS_DIR.resolve()
+        or not target.is_relative_to(skill_dir)
+        or not target.is_file()
+    ):
         return f"Ресурс '{resource_path}' не найден в навыке '{skill_name}'."
-    return target.read_text(encoding="utf-8")
+    with target.open(encoding="utf-8", errors="replace") as file:
+        return file.read(8000)
 
 
 def run_shell(command: str, shell: str = "bash") -> str:
     """Выполняет команду в изолированной Docker-песочнице (bash или pwsh)."""
-    if shell == "pwsh":
-        cmd = ["docker", "exec", "-w", "/workspace", SANDBOX_CONTAINER, "pwsh", "-NoProfile", "-Command", command]
-    else:
-        cmd = ["docker", "exec", "-w", "/workspace", SANDBOX_CONTAINER, "bash", "-c", command]
-
+    if shell not in {"bash", "pwsh"}:
+        raise ValueError("Допустимые оболочки: bash и pwsh.")
+    if not SANDBOX_URL:
+        return "Песочница недоступна. Запустите сервис sandbox и задайте SANDBOX_URL."
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-        return f"exit_code: {res.returncode}\nstdout:\n{res.stdout.strip()}\nstderr:\n{res.stderr.strip()}".strip()
-    except subprocess.TimeoutExpired:
-        return "Ошибка: превышен таймаут выполнения команды (30 сек)."
+        with httpx.Client(timeout=35, trust_env=False) as client:
+            response = client.post(f"{SANDBOX_URL}/run", json={"shell": shell, "command": command})
+            response.raise_for_status()
+            return response.json()["output"]
+    except httpx.HTTPError:
+        return "Ошибка: связь с песочницей прервана."

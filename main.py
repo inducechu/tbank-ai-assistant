@@ -13,6 +13,7 @@ load_dotenv()
 
 from core.reminder_worker import run_worker
 from interfaces.cli import main as run_cli
+from interfaces.tg_bot import configuration_error
 from interfaces.tg_bot import main as run_tg
 
 
@@ -52,6 +53,12 @@ def main() -> None:
     )
     parser.add_argument("--interval", type=int, default=15, help="Интервал проверки напоминаний (сек)")
     args = parser.parse_args()
+    if args.interval < 1:
+        parser.error("--interval должен быть положительным числом секунд.")
+
+    tg_error = configuration_error() if args.mode != "cli" else None
+    if args.mode == "tg" and tg_error:
+        parser.error(tg_error)
 
     start_background_worker(interval_seconds=args.interval)
 
@@ -60,7 +67,10 @@ def main() -> None:
     elif args.mode == "cli":
         run_cli()
     else:
-        start_background_tg()
+        if tg_error:
+            print(f"Telegram отключён. {tg_error}", file=sys.stderr)
+        else:
+            start_background_tg()
         run_cli()
 
 

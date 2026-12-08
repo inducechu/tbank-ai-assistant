@@ -1,11 +1,9 @@
 ---
 name: reminders
-description: Создание, просмотр и отметка выполненных напоминаний с поддержкой фонового воркера.
+description: Разовые и периодические напоминания, список активных задач и отмена по номеру.
 ---
 
-# Навык Reminders
-
-Управление напоминаниями через `skills/reminders/tool.py`:
-- Добавить (через N минут или ISO-время): `python3 skills/reminders/tool.py add "Текст" --in-minutes 10` или `--at "2026-12-03T18:00:00"`
-- Список активных: `python3 skills/reminders/tool.py list`
-- Отметить выполненным: `python3 skills/reminders/tool.py done <id>`
+- `skill_add_reminder` принимает текст и либо `in_minutes`, либо точное `at` в ISO 8601.
+- Для периодического напоминания укажи `repeat_minutes`. Даты без смещения трактуются в настроенном часовом поясе.
+- `skill_list_reminders` выводит активные напоминания. Для отмены передай ID в `skill_cancel_reminder`.
+- Сообщай пользователю ID и время из результата инструмента.

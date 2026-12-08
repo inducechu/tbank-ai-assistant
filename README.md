@@ -1,142 +1,60 @@
-# 🤖 ИИ-ассистент «ОГРЫЗОК»
+# ОГРЫЗОК · персональный ИИ-ассистент
 
-Автономный персональный ИИ-ассистент на Python 3.14 с самодельным ядром и нативным tool calling (без тяжёлых агентских фреймворков). Все вызовы моделей проходят через единый шлюз **LiteLLM Proxy** с учётом токенов в **PostgreSQL** и трассировкой в **Arize Phoenix**, а выполнение кода и shell-команд изолировано в отдельном Docker-контейнере **Sandbox**.
+Самодельный цикл нативного tool calling на Python. CLI и Telegram используют общую очередь и историю в SQLite. Модели вызываются через LiteLLM Proxy. Bash и PowerShell выполняются в выделенном контейнере.
 
----
+## Быстрый старт
 
-## Возможности и архитектура
+**Для Docker** нужны Docker Desktop или Docker Engine и Docker Compose v2.24+. Скопируйте `.env.example` в `.env` командой `cp .env.example .env` или `Copy-Item .env.example .env` в PowerShell.
 
-* **Единый LLM-шлюз (`LiteLLM Proxy + PostgreSQL`):** маршрутизация запросов к чат-моделям и моделям эмбеддингов (`default-embed`), фолбэки при ошибках `429`/`5xx`, контроль расходов и логирование запросов.
-* **Гибридная долговременная память (`Embeddings + SQLite FTS5`):** сохраняет факты о пользователе (`remember_fact`) в виде векторных эмбеддингов и полнотекстового индекса, объединяя косинусное сходство и поиск по ключевым словам (`recall_facts`). Поддерживает автоматическое сжатие контекста (`compaction`) при длинных диалогах.
-* **Два синхронизированных интерфейса (`Telegram + CLI`):** работают поверх общей базы данных `data/ogryzok.db` и единой очереди задач — диалог, начатый в Telegram, можно продолжить в консоли и наоборот.
-* **Изолированная песочница (`ogryzok-sandbox`):** shell-команды агента в Docker выполняются строго внутри отдельного контейнера с ограничением ресурсов (`512 MB` RAM, `1.0` CPU), а при локальном запуске — через PowerShell 7+ (`pwsh`) или `bash`.
-* **Файлы, MCP и стандарты (`AGENTS.md` / `SKILL.md`):**
-    * Подключение к MCP-серверу файловой системы (`@modelcontextprotocol/server-filesystem`) в директории `workspace/`.
-    * Поддержка инструкций проекта из `AGENTS.md` и прогрессивной загрузки навыков из `skills/*/SKILL.md`.
-    * Иерархическое чтение дерева каталогов.
-* **Умные напоминания и календари:** фоновый воркер отправляет пуш-уведомления в Telegram по расписанию; поддерживаются раздельные календари (`work` и `study`) и веб-поиск (`ddgs`).
-* **Наблюдаемость (`Arize Phoenix`):** трассировка всех шагов агента, вызовов инструментов и задержек LLM по протоколу OpenTelemetry (`http://localhost:6006`).
+Заполните `OPENROUTER_API_KEY` и задайте собственный длинный `LITELLM_MASTER_KEY` с префиксом `sk-`. Агент использует master key, если `LITELLM_API_KEY` оставлен пустым. Можно использовать отдельный ключ клиента LiteLLM с доступом к моделям из конфигурации.
 
----
+**CLI в Docker**
 
-## Быстрый старт через Docker Compose
-
-### 1. Требования
-* Установленный **Docker** и **Docker Compose** (Docker Desktop на Windows/macOS или `docker-compose-plugin` на Linux).
-* API-ключ от [OpenRouter](https://openrouter.ai/).
-* Токен Telegram-бота от [@BotFather](https://t.me/BotFather) и ваш числовой Telegram ID (можно узнать у [@userinfobot](https://t.me/userinfobot)).
-
-### 2. Клонирование и создание `.env`
-Клонируйте репозиторий и создайте файл `.env` в корне проекта:
 ```bash
-git clone git@github.com:inducechu/tbank-ai-assistant.git
-cd tbank-ai-assistant
-nano .env
+docker compose run --rm --build bot python -m main cli
 ```
 
-Вставьте в `.env` следующую конфигурацию и подставьте свои ключи:
-```env
-# Ключ от OpenRouter ([https://openrouter.ai/](https://openrouter.ai/))
-OPENROUTER_API_KEY=sk-or-v1-...
+**Telegram и CLI вместе**
 
-# Настройки шлюза LiteLLM (можно оставить по умолчанию)
-LITELLM_MASTER_KEY=sk-ogryzok-local-123
-LITELLM_API_KEY=sk-ogryzok-local-123
-LITELLM_MODEL=default-llm
-LITELLM_EMBED_MODEL=default-embed
+1. Укажите `TELEGRAM_BOT_TOKEN` и числовой `ALLOWED_TG_ID` владельца в `.env`.
+2. Выполните `docker compose up -d --build` и отправьте `/start` боту в личном чате.
+3. Откройте CLI через `docker compose exec bot python -m main cli`. Диалог, начатый в Telegram, доступен здесь.
 
-# Настройки Telegram-бота (@BotFather и @userinfobot)
-TELEGRAM_BOT_TOKEN=123456:ABC-DEF...
+Команда `docker compose logs -f bot litellm sandbox` показывает состояние стека. `docker compose down` останавливает сервисы, сохраняя данные. На Linux с UID или GID, отличным от 1000, укажите свой `APP_UID` и `APP_GID` в `.env`, чтобы исполнитель мог записывать в `workspace/`.
 
-# Опционально: SOCKS5/HTTP прокси для Telegram и веб-поиска
-# (для локального прокси на хосте из Docker используйте host.docker.internal)
-TELEGRAM_PROXY=
+**Проверка без ключей**
 
-# Название ассистента
-AGENT_NAME=ОГРЫЗОК
-```
-
-### 3. Сборка и запуск
-Запустите весь стек сервисов (`bot`, `litellm`, `postgres`, `phoenix`, `sandbox`):
 ```bash
-docker compose up -d --build
+python -m venv .venv
+# Linux и macOS: source .venv/bin/activate
+# PowerShell: .venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -m unittest discover -s tests -v
+python -m main cli
 ```
 
-После запуска:
-1. Откройте вашего бота в Telegram и отправьте `/start` (бот запомнит `chat_id` для фоновых напоминаний).
-2. Дашборд трейсинга **Arize Phoenix** доступен в браузере по адресу: `http://localhost:6006`.
+Тесты используют временную базу и подставные ответы сервисов. Локальный CLI работает с OpenAI-совместимым шлюзом из `LITELLM_BASE_URL` и не требует Telegram. Для файлового MCP вне Docker установите Node.js 24+. Первый локальный запуск `npx` загружает закреплённый пакет. В Docker пакет установлен при сборке.
 
----
+## Возможности
 
-## Управление и работа с интерфейсами
+| Сценарий | Настройка |
+|---|---|
+| Файлы, каталоги, навыки | Рабочие файлы хранятся в `workspace/`. `AGENTS.md` из ближайшей папки имеет приоритет над вышестоящими. `SKILL.md` загружается по запросу, каталог навыков показывает только метаданные. Файловый MCP подключается по stdio. |
+| Bash и PowerShell 7 | Compose задаёт внутренний `SANDBOX_URL`. Исполнитель видит рабочую папку и навыки, работает с лимитами и без опубликованного порта. На Windows используется PowerShell 7 из Linux-контейнера Docker Desktop. |
+| Поиск в интернете | Инструмент DDGS возвращает ссылки и краткие выдержки. |
+| Напоминания | Разовое время или интервал повторения. В Telegram уведомления идут владельцу, без Telegram — выводятся в запущенный CLI. Сбой отправки в Telegram приводит к повтору с задержкой. |
+| Календарь | Локальные календари `work` и `study` со списком и конфликтами. `CALDAV_URL`, `CALDAV_USERNAME`, `CALDAV_PASSWORD` и при необходимости `CALDAV_CALENDAR_NAME` подключают чтение и запись личного календаря. |
+| Внешнее расписание | `EXTERNAL_ICS_URL` подключает источник iCalendar, например расписание занятий или турнира. Поддерживаются повторяющиеся события. |
+| GitHub | Укажите репозиторий в формате `owner/repo`. Для приватных репозиториев и более высоких лимитов укажите `GITHUB_TOKEN` с правами чтения issues. |
+| eBay и Etsy | eBay Browse использует `EBAY_CLIENT_ID` и `EBAY_CLIENT_SECRET` либо готовый `EBAY_ACCESS_TOKEN`. Etsy использует `ETSY_API_KEY` в формате заголовка `x-api-key` из кабинета разработчика. Результаты содержат цену, валюту и ссылку. |
+| Home Assistant | Настройте `HA_URL`, `HA_TOKEN` и список `HA_ALLOWED_ENTITIES` через запятую. Поддерживаются `light.*` и `switch.*`. Команды владельца имеют вид `/home light.desk status`, `/home light.desk on`, `/home light.desk off`. |
 
-* **Подключиться к консольному интерфейсу (CLI) поверх общей базы:**
-  ```bash
-  docker compose exec -it bot python3 -m main cli
-  ```
-* **Посмотреть логи бота и воркера напоминаний:**
-  ```bash
-  docker compose logs -f bot
-  ```
-* **Посмотреть логи LLM-шлюза:**
-  ```bash
-  docker compose logs -f litellm
-  ```
-* **Проверить статус всех контейнеров:**
-  ```bash
-  docker compose ps
-  ```
-* **Пересобрать после изменения кода или `.env`:**
-  ```bash
-  docker compose up -d --build
-  ```
-* **Остановить все сервисы:**
-  ```bash
-  docker compose down
-  ```
+`APP_TIMEZONE` задаёт часовой пояс для дат интерфейса и входных дат без смещения. Напоминания хранят сроки в UTC. При обновлении старого проекта даты без смещения трактуются в `APP_TIMEZONE`, а локальные события однократно импортируются из `data/calendars.json`. Перед заменой файлов сохраните свою папку `data/`.
 
----
+## Наблюдаемость и демонстрация
 
-## Локальный запуск без Docker (Linux / WSL / macOS / Windows)
+- **LiteLLM Admin UI** на `http://localhost:4000/ui` показывает расход и токены при подключённом Postgres. `gateway/litellm_config.yaml` задаёт модель чата, резервный маршрут и глобальный лимит в 5 USD в сутки.
+- **Phoenix** на `http://localhost:6006` принимает OTLP-трассы. Один запрос связывает шаг чата, эмбеддинги, суммаризацию и инструменты. Логи агента содержат тип события, trace ID и токены без содержимого диалога.
+- **Для защиты** начните диалог в Telegram, продолжите в CLI и выполните файловый вызов MCP. Затем запустите `pwd` в Bash и проверку версии `$PSVersionTable.PSVersion` в PowerShell через самого агента. Покажите сводку длинного диалога, тестовое напоминание и одну настроенную внешнюю интеграцию. Закончите трассой запроса и записью об использовании токенов.
 
-1. Установите **Python 3.12+** и **Node.js 18+** (для работы MCP-сервера файлов).
-2. Создайте виртуальное окружение и установите зависимости:
-   ```bash
-   python3 -m venv .venv
-   source .venv/bin/activate
-   pip install -r requirements.txt
-   pip install "litellm[proxy]"
-   ```
-3. Создайте `.env` по шаблону выше.
-4. В первом терминале запустите шлюз LiteLLM:
-   ```bash
-   source .venv/bin/activate
-   set -a && source .env && set +a
-   litellm --config gateway/litellm_config.yaml --port 4000
-   ```
-5. Во втором терминале запустите ассистента (доступные режимы: `cli`, `tg`, `both`):
-   ```bash
-   source .venv/bin/activate
-   python3 -m main both
-   ```
-
----
-
-## Структура проекта
-
-```text
-tbank-ai-assistant/
-├── core/                   # Ядро агента, нативный tool calling, compaction, загрузчик AGENTS.md/SKILL.md
-├── gateway/                # Конфигурация LiteLLM Proxy (чат-модели и default-embed)
-├── interfaces/             # Telegram-бот (aiogram) и консольный интерфейс (CLI)
-├── memory/                 # SQLite-хранилище, векторные эмбеддинги и FTS5-поиск
-├── sandbox/                # Dockerfile изолированной песочницы для выполнения кода
-├── skills/                 # Навыки в формате SKILL.md, shell-инструмент, календари, веб-поиск
-├── workers/                # Фоновый воркер проверки и отправки напоминаний
-├── workspace/              # Рабочая директория агента (доступна для MCP и sandbox)
-├── data/                   # База данных ogryzok.db и служебные файлы
-├── AGENTS.md               # Системные правила поведения агента в проекте
-├── docker-compose.yml      # Оркестрация bot, sandbox, litellm, postgres и phoenix
-├── Dockerfile              # Сборка образа бота с Python 3.14, Node.js и Docker CLI
-└── main.py                 # Единая точка входа
-```
+Статусы проверок и границы проверки приведены в `REPORT.md`.

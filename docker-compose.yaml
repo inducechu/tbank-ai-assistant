@@ -8,53 +8,116 @@ services:
       POSTGRES_DB: litellm
     volumes:
       - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm -d litellm"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
 
   phoenix:
     image: arizephoenix/phoenix:latest
     restart: unless-stopped
     ports:
-      - "6006:6006"
-      - "4317:4317"
+      - "127.0.0.1:6006:6006"
+    environment:
+      PHOENIX_WORKING_DIR: /mnt/data
+      PHOENIX_ENABLE_AUTH: "false"
+    volumes:
+      - phoenix_data:/mnt/data
 
   litellm:
     image: ghcr.io/berriai/litellm:main-latest
     restart: unless-stopped
     ports:
-      - "4000:4000"
+      - "127.0.0.1:4000:4000"
     volumes:
       - ./gateway/litellm_config.yaml:/app/config.yaml:ro
     environment:
       DATABASE_URL: postgresql://litellm:litellm_password@postgres:5432/litellm
-      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
-      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       OTEL_EXPORTER_OTLP_ENDPOINT: http://phoenix:6006/v1/traces
+      OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
     command: ["--config", "/app/config.yaml", "--port", "4000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=2).close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 8
+      start_period: 30s
     depends_on:
-      - postgres
-      - phoenix
+      postgres:
+        condition: service_healthy
+      phoenix:
+        condition: service_started
 
   sandbox:
     build: ./sandbox
-    container_name: ogryzok-sandbox
     restart: unless-stopped
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777
     volumes:
       - ./workspace:/workspace
       - ./skills:/skills:ro
+    networks: [sandbox_net]
+    pids_limit: 64
     mem_limit: 512m
     cpus: 1.0
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=2).close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
 
   bot:
     build: .
-    container_name: ogryzok-bot
     restart: unless-stopped
-    env_file: .env
     environment:
       LITELLM_BASE_URL: http://litellm:4000
+      LITELLM_API_KEY: ${LITELLM_API_KEY:-${LITELLM_MASTER_KEY:-}}
+      LITELLM_MODEL: ${LITELLM_MODEL:-default-llm}
+      LITELLM_EMBED_MODEL: ${LITELLM_EMBED_MODEL:-default-embed}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      ALLOWED_TG_ID: ${ALLOWED_TG_ID:-}
+      TELEGRAM_PROXY: ${TELEGRAM_PROXY:-}
+      AGENT_NAME: ${AGENT_NAME:-ОГРЫЗОК}
+      APP_TIMEZONE: ${APP_TIMEZONE:-UTC}
+      DB_PATH: ${DB_PATH:-/app/data/ogryzok.db}
+      MAX_CONTEXT_TOKENS: ${MAX_CONTEXT_TOKENS:-24000}
+      MAX_OUTPUT_TOKENS: ${MAX_OUTPUT_TOKENS:-1024}
+      SANDBOX_URL: http://sandbox:8765
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://phoenix:6006/v1/traces
+      CALDAV_URL: ${CALDAV_URL:-}
+      CALDAV_USERNAME: ${CALDAV_USERNAME:-}
+      CALDAV_PASSWORD: ${CALDAV_PASSWORD:-}
+      CALDAV_CALENDAR_NAME: ${CALDAV_CALENDAR_NAME:-}
+      EXTERNAL_ICS_URL: ${EXTERNAL_ICS_URL:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      EBAY_CLIENT_ID: ${EBAY_CLIENT_ID:-}
+      EBAY_CLIENT_SECRET: ${EBAY_CLIENT_SECRET:-}
+      EBAY_ACCESS_TOKEN: ${EBAY_ACCESS_TOKEN:-}
+      ETSY_API_KEY: ${ETSY_API_KEY:-}
+      HA_URL: ${HA_URL:-}
+      HA_TOKEN: ${HA_TOKEN:-}
+      HA_ALLOWED_ENTITIES: ${HA_ALLOWED_ENTITIES:-}
     volumes:
       - ./data:/app/data
       - ./workspace:/app/workspace
     depends_on:
-      - litellm
+      litellm:
+        condition: service_healthy
+      sandbox:
+        condition: service_healthy
+    networks: [default, sandbox_net]
 
 volumes:
   pg_data:
+  phoenix_data:
+
+networks:
+  sandbox_net:
+    internal: true
