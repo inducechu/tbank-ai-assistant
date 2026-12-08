@@ -127,6 +127,29 @@ def save_message(user_id: str, msg: dict) -> None:
         )
 
 
+def save_messages(user_id: str, messages: list[dict]) -> None:
+    if not messages:
+        return
+    rows = [
+        (
+            user_id,
+            msg["role"],
+            msg.get("content"),
+            json.dumps(msg["tool_calls"], ensure_ascii=False) if msg.get("tool_calls") else None,
+            msg.get("tool_call_id"),
+        )
+        for msg in messages
+    ]
+    with _get_conn() as conn:
+        conn.executemany(
+            """
+            INSERT INTO messages (user_id, role, content, tool_calls_json, tool_call_id)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+
+
 def get_history(user_id: str) -> list[dict]:
     with _get_conn() as conn:
         rows = conn.execute(
